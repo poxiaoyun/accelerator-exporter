@@ -11,12 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
+	corev1 "k8s.io/api/core/v1"
 	podresourcesv1 "k8s.io/kubelet/pkg/apis/podresources/v1"
 
 	"xiaoshiai.cn/accelerator-exporter/pkg/accelerator"
@@ -91,25 +94,37 @@ func (r *PodResourcesReader) Allocations(ctx context.Context) ([]accelerator.All
 		return nil, err
 	}
 	// resolved deduplicates the Pod metadata lookups of this single read.
-	resolved := map[string]string{}
+	resolved := map[string]*corev1.Pod{}
 	var allocations []accelerator.Allocation
 	var allocationErrors []error
 	for _, pod := range response.GetPodResources() {
 		if pod.GetName() == "" || pod.GetNamespace() == "" {
 			continue
 		}
-		uid, err := r.podUID(ctx, pod.GetNamespace(), pod.GetName(), resolved)
+		metadata, err := r.podMetadata(ctx, pod.GetNamespace(), pod.GetName(), resolved)
 		if err != nil {
 			allocationErrors = append(allocationErrors, err)
 			continue
 		}
+		real := metadata.Annotations["huawei.com/AscendReal"]
+		ascend, ascendErr := resolveAscendPhysicalIDs(pod, real)
+		if ascendErr != nil {
+			allocationErrors = append(allocationErrors, fmt.Errorf("Pod %s/%s: %w", pod.GetNamespace(), pod.GetName(), ascendErr))
+		}
 		for _, container := range pod.GetContainers() {
 			for _, devices := range container.GetDevices() {
-				for _, deviceID := range devices.GetDeviceIds() {
+				ids := devices.GetDeviceIds()
+				if isAscendPhysicalResource(devices.GetResourceName()) && real != "" {
+					if len(ids) == 0 {
+						continue
+					}
+					ids, ascend = ascend, nil
+				}
+				for _, deviceID := range ids {
 					allocations = append(allocations, accelerator.Allocation{
 						Namespace:      pod.GetNamespace(),
 						Pod:            pod.GetName(),
-						PodUID:         uid,
+						PodUID:         string(metadata.UID),
 						Container:      container.GetName(),
 						NativeResource: devices.GetResourceName(),
 						NativeDeviceID: deviceID,
@@ -176,21 +191,68 @@ func (r *PodResourcesReader) connect() (*grpc.ClientConn, error) {
 	return connection, nil
 }
 
-// podUID resolves a Pod UID, reusing the answer within one read only: a Pod's
-// UID cannot change while the read is in flight, but it must not be carried into
-// the next round, where the Pod may have been replaced.
-func (r *PodResourcesReader) podUID(ctx context.Context, namespace, name string, cache map[string]string) (string, error) {
+// podMetadata reuses Pod data only within one allocation snapshot.
+func (r *PodResourcesReader) podMetadata(ctx context.Context, namespace, name string, cache map[string]*corev1.Pod) (*corev1.Pod, error) {
 	if r.metadata == nil {
-		return "", fmt.Errorf("no Pod metadata source configured for Pod %s/%s", namespace, name)
+		return nil, fmt.Errorf("no Pod metadata source configured for Pod %s/%s", namespace, name)
 	}
 	key := namespace + "/" + name
-	if uid, ok := cache[key]; ok {
-		return uid, nil
+	if pod, ok := cache[key]; ok {
+		return pod, nil
 	}
-	uid, err := r.metadata.PodUID(ctx, namespace, name)
+	pod, err := r.metadata.Pod(ctx, namespace, name)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	cache[key] = uid
-	return uid, nil
+	cache[key] = pod
+	return pod, nil
+}
+
+func isAscendPhysicalResource(resource string) bool {
+	return resource == "huawei.com/Ascend910" || resource == "huawei.com/Ascend910B"
+}
+
+// AscendReal describes the real chips after device-plugin remapping. It is
+// Pod-scoped, so it can only be attributed to an unambiguous device group.
+func resolveAscendPhysicalIDs(pod *podresourcesv1.PodResources, real string) ([]string, error) {
+	if real == "" {
+		return nil, nil
+	}
+	var containerName, resourceName string
+	allocated := map[string]struct{}{}
+	for _, container := range pod.GetContainers() {
+		for _, devices := range container.GetDevices() {
+			if !isAscendPhysicalResource(devices.GetResourceName()) || len(devices.GetDeviceIds()) == 0 {
+				continue
+			}
+			if resourceName != "" && (containerName != container.GetName() || resourceName != devices.GetResourceName()) {
+				return nil, fmt.Errorf("AscendReal cannot be attributed to multiple device groups")
+			}
+			containerName, resourceName = container.GetName(), devices.GetResourceName()
+			for _, id := range devices.GetDeviceIds() {
+				allocated[id] = struct{}{}
+			}
+		}
+	}
+	if resourceName == "" {
+		return nil, nil
+	}
+	ids := strings.Split(real, ",")
+	// The plugin may report only the confirmed physical chips of a larger reservation.
+	if len(ids) > len(allocated) {
+		return nil, fmt.Errorf("AscendReal lists more devices than kubelet allocated")
+	}
+	prefix := strings.TrimPrefix(resourceName, "huawei.com/") + "-"
+	seen := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		id = strings.TrimSpace(id)
+		index, found := strings.CutPrefix(id, prefix)
+		number, err := strconv.ParseUint(index, 10, 32)
+		if !found || err != nil || strconv.FormatUint(number, 10) != index || seen[id] {
+			return nil, fmt.Errorf("invalid or duplicate physical device ID in AscendReal")
+		}
+		ids[i] = id
+		seen[id] = true
+	}
+	return ids, nil
 }
