@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0] - 2026-12-14
+
+### Fixed
+
+- Resolve Ascend physical device allocations when pods use split allocation groups or partial `AscendReal` annotations (#2, @fjq123123).
+
 ## [1.3.1] - 2026-11-19
 
 ### Added
